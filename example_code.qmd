@@ -1,0 +1,304 @@
+---
+title: "timeseries-regression-example"
+author: "Kath O'Reilly"
+format: html
+editor: visual
+---
+
+## Methods: modelling data with temporal and spatial correlation
+
+What am I trying to solve here?
+
+-   I've written a function that describes our first objective *"Is there elevation in GI syndromic surveillance indicators that coincide with change in dominating circulating norovirus genotype?*
+
+-   However, I'm unsure how to estimate the parameters of the model, ie. what suit of R packages best accounts for the lack of independent observations? (I don't want to do by hand)
+
+-   Best thing to do is build up the complexity and check the approach deals with everything I want it to deal with
+
+Using the example here <https://nicolarighetti.github.io/Time-Series-Analysis-With-R/regression.html>
+
+See this book to for temporal models in INLA <https://becarioprecario.bitbucket.io/inla-gitbook/ch-temporal.html>
+
+the bigger website <https://www.r-inla.org/index.html>
+
+To also figure out - to what extent should DLMs be used? What is the similiarities and differences between this this and INLA?
+
+## What we want in the model
+
+-   time correlated values *done*
+
+-   inclusion of covariates *done*
+
+-   seasonality in an explanatory variable (ideally week effect over 1 year period)
+
+-   examination of a interruption *done*
+
+-   accounting for space correlation *know this is possible in inla*
+
+## Example: seasonality (air passenger data)
+
+This example just shows the 'classical' approaches to time series data. We are modelling the trend and season, and not saying anything about *what* explains the observations, but we are able to make predictions. Consequently, there are no covariates in this model.
+
+```{r}
+set.seed(123)
+data("AirPassengers")
+
+# libraries
+library(dynlm)
+#install.packages("INLA", repos=c(getOption("repos"), INLA="https://inla.r-inla-download.org/R/stable"), dep=TRUE)
+library(INLA)
+```
+
+This example uses uses monthly air passenger data. It is time series data with a 12 repeat.
+
+Before we do the analysis, need to
+
+-   log the data and use this as an outcome (as there is a large increase in variance as mean value increases year on year)
+
+### a) dynlm library
+
+The library "dynlm" can fit dynamic (ie. time lags) forms of a regression model. Special terms include,
+
+-   'trend' being a linear (?) trend term
+
+-   'season' being the repeat frequency specified in the ts object. It just fits general terms.
+
+-   'L(x,s)' being a lagged term by t. If s=1 this is equivalent to a AR1.
+
+```{r}
+# i) transform the data
+ap <- log(AirPassengers)
+passengers <- as.vector(AirPassengers)
+date <- seq.Date(from = as.Date("1949-01-01"), 
+                 to = as.Date("1960-12-01"), by="month")
+
+#ap_x <- 2 * stats::lag(ap, -3) + rnorm(length(ap), 0, 0.2)
+
+# ii) fit a simple model
+# simple model with a trend and seasonal component
+ap_fm <- dynlm(ap ~ trend(ap) + season(ap) )
+summary(ap_fm)
+
+seas <- ap_fm$coefficients[3:13]
+plot(x=c(1:11),seas,pch=16)
+
+fit <- predict(ap_fm)
+fit2 <- ts(data = fit,
+           start=c(1949, 01), 
+                end=c(1960, 12), 
+                frequency = 12)
+
+# plotting time series data is not fun...
+AirPassengers_multi <- ts.union(ap,fit2)
+
+plot.ts(AirPassengers_multi, 
+        main = "Outcome and fit",
+        xlab = "TIME", ylab = "VALUES",
+        col = c("blue", "black"), 
+        lwd=c(1, 1), lty=c(1, 2),
+        plot.type = "single")
+
+```
+
+```{r}
+# ii) is there autocorrelation in the residuals?
+res <- ap-fit2
+acf(res)
+# yeeeees!
+
+# so a acf function is needed.
+ap_x <- 2 * stats::lag(ap, -3) + rnorm(length(ap), 0, 0.2)
+ap_fm03 <- dynlm(ap ~ trend(ap) + season(ap) + L(ap_x, 3))
+summary(ap_fm03)
+
+# compare the residuals
+fit <- predict(ap_fm03)
+fit3 <- ts(data = fit,
+           start=c(1949, 01), 
+                end=c(1960, 12), 
+                frequency = 12)
+res03 <- ap-fit3
+acf(res03)
+# better but not fully removed
+```
+
+### b) INLA library
+
+INLA stands for integrated nested laplace approximation (it's all about the estimation precedure). Great reliable modelling, across both space and time.
+
+The terminology is a bit different, typically terms in the equation being specified using the f(...) terminology,
+
+-   f(x,model="ar1") specified that the covariate is modelled assuming a AR1 term.
+
+```{r}
+# create month term
+data_frame_format$month <- format(data_frame_format$Date,"%m")
+# create dummy variable of outcome
+data_frame_format$x <- data_frame_format$PassLog
+# dummy for time
+data_frame_format$time <- c(1:dim(data_frame_format)[1])
+# i) model
+modeli <- inla(PassLog ~ month + f(time, model = "ar1"), data = data_frame_format,
+  control.predictor = list(compute = TRUE)
+)
+summary(modeli)
+
+# add some priors so we can extract parameter estimates
+modelii <- inla(PassLog ~ month + f(time, model = "ar1",hyper = list(prec = list(param = c(10, 100)))), 
+               data = data_frame_format,
+  control.predictor = list(compute = TRUE),
+  control.compute = list(dic = TRUE, waic = TRUE, cpo = TRUE),
+  control.family = list(hyper = list(prec = list(param = c(10, 100))))
+)
+summary(modelii)
+```
+
+## Example: covariates (sim data)
+
+Specify a model with outcome y and covariates x, simulate. Then estimate parameters of the model to illustrate that modelling approach is sensible.
+
+Simple model,
+
+$$
+y_t = 15 + 0.8x_{t-1} + \epsilon \\
+\epsilon \sim N(0,1)
+$$
+
+```{r}
+set.seed(999)
+# specify that x is of ar(1) (I think)
+x_series <- arima.sim(n = 200, list(order = c(1,0,0), ar = 0.7, sd=1))
+
+plot(x_series)
+
+# simulate corresponding y,
+y_series <- 15 + 0.8*lag(x_series,-1) + rnorm(196,0,1)
+
+# combine in a dataframe,
+dat_xy <- data.frame(y_series,x_series)
+# and estimate parameters,
+
+# (worth comparing the lm) lm1 <- lm(y_series[,1] ~ x_series[,2] )
+
+# i) using dynlm
+dynlm.fit <- dynlm(y_series ~ L(x_series, 1) )
+summary(dynlm.fit)
+# so can see that parameters are re-estimated well.
+
+# ii) using INLA
+print(paste0("INLA model output..."))
+modelb <- inla(y_series ~ f(x_series, model = "ar1",hyper = list(prec = list(param = c(10, 100)))), 
+               data = dat_xy,
+  control.predictor = list(compute = TRUE),
+  control.compute = list(dic = TRUE, waic = TRUE, cpo = TRUE),
+  control.family = list(hyper = list(prec = list(param = c(10, 100))))
+)
+summary(modelb)
+# not 100% sure this is the correct model specification? 
+```
+
+## Example: interruption (dispensings)
+
+### a) example in website
+
+```{r}
+# Load data
+quet <- read.csv(file = "dispensings.csv")
+
+# Convert data to time series object
+quet.ts <- ts(quet[,2], frequency=12, start=c(2011, 1))
+
+# Plot data to visualize time series
+plot.ts(quet.ts, ylim=c(0, 40000), col = "blue", xlab = "Month", ylab = "Dispensings")
+# Add vertical line indicating date of intervention (January 1, 2014)
+abline(v=2014, col = "gray", lty = "dashed", lwd=2)
+
+library(xts)
+# Create variable representing step change and view
+step <- as.numeric(as.yearmon(time(quet.ts)) >= "Jan 2014")
+step
+# Create variable representing ramp (change in slope) and view
+ramp <- c(rep(0, 36), seq(1, 12, 1))
+ramp 
+```
+
+```{r}
+library(forecast)
+
+# Use automated algorithm to identify parameters
+model1 <- auto.arima(quet.ts, xreg = cbind(step, ramp), stepwise=FALSE)
+
+# Check residuals
+checkresiduals(model1)
+model1
+
+# To forecast the counterfactual, model data excluding post-intervention time period
+model2 <- Arima(window(quet.ts, end = c(2013, 12)), order = c(2, 1, 0), 
+                seasonal = list(order = c(0, 1, 1), period = 12))
+
+# Forecast 12 months post-intervention and convert to time series object
+fc <- forecast(model2, h = 12)
+
+# covert the average forecast (fc$mean) in a time series object
+fc.ts <- ts(as.numeric(fc$mean), start=c(2014, 1), frequency = 12)
+
+# Combine the observed and the forecast data
+quet.ts.2 <- ts.union(quet.ts, fc.ts)
+#quet.ts.2
+
+# Plot
+plot.ts(quet.ts.2, plot.type = "single", 
+     col=c('blue','red'), xlab="Month", ylab="Dispensings", 
+     lty=c("solid", "dashed"), ylim=c(0,40000))
+
+abline(v=2014, lty="dashed", col="gray")
+
+library(lmtest)
+
+model1
+coeftest(model1)
+confint(model1)
+```
+
+### b) INLA
+
+```{r}
+library(INLA)
+# create dataframe
+disp <- quet
+disp$ramp <- ramp
+disp$step <- step
+disp$t <- 1:dim(disp)[1]
+
+# define model
+# ar1, and fitting a hyperprior (prevent over-fitting)
+hyper2 = list(theta1=list(initial=2, fixed=T))
+form2 <- dispensings ~ f(t,model="ar1",hyper=hyper2)# + step + ramp
+m3 <- inla(form2, 
+           data=disp,family = "gaussian")
+summary(m3)
+
+#res2 <- inla(formula=for2,data=disp,family=family)
+plot(disp$dispensings, col="blue",
+     ylab="fitting result")
+lines(m3$summary.random$t[ ,"mean"]+m3$summary.fixed$mean[1])
+
+# add in step and ramp
+hyper4 = list(theta1=list(initial=2, fixed=T))
+form4 <- dispensings ~ f(t,model="ar1",hyper=hyper4) + step + ramp
+m4 <- inla(form4, 
+           data=disp,family = "gaussian")
+summary(m4)
+```
+
+Next steps:
+
+-   include step change
+
+-   compare the results using inla package
+
+Not yet considered
+
+-   spatial variability (actually INLA...and INLA includes temporal functions too)
+
+-   check above inference is also done correctly with INLA. Should be ok for temporal trends, but I'm still a bit unclear for step changes... how best to code this in.
